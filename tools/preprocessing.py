@@ -50,6 +50,24 @@ DATASET_CONFIG = {
     },
 }
 
+def require_cupy():
+    """Fail explicitly when GPU filtering is requested without usable CUDA."""
+    try:
+        import cupy as cp
+    except ImportError as exc:
+        raise RuntimeError(
+            "GPU filtering requires CuPy matching the CUDA installation "
+            "(for example cupy-cuda12x). Use --filter-backend cpu otherwise."
+        ) from exc
+    try:
+        if cp.cuda.runtime.getDeviceCount() < 1:
+            raise RuntimeError("No visible CUDA device")
+        cp.zeros(1).sum().item()
+    except Exception as exc:
+        raise RuntimeError("GPU filtering requires a working, allocated CUDA GPU") from exc
+    return cp
+
+
 class Preprocessor:
     def __init__(
         self,
@@ -63,7 +81,11 @@ class Preprocessor:
         filter_scale_km=400,
         weight_path=WEIGHTS_DIR,
         weight_name="glorys12",
+        filter_backend="cpu",
     ):
+        if filter_backend not in ("cpu", "gpu"):
+            raise ValueError("filter_backend must be cpu or gpu")
+        self.filter_backend = filter_backend
         self.filtering = filtering
         self.filter_scale_km = filter_scale_km
         self.verbose = verbose
@@ -71,7 +93,15 @@ class Preprocessor:
         self.weight_path = Path(weight_path)
         self.weight_path.mkdir(parents=True, exist_ok=True)
         self.use_mask = use_mask
-        self.ds = xr.open_dataset(src_path, chunks={"time": 1})
+        # Bound source reads to one time/depth slice. Time-only chunks load
+        # the entire GLORYS 3-D field on one worker before interpolation.
+        with xr.open_dataset(src_path) as source:
+            source_chunks = {
+                dim: 1 for dim in ("time", "depth", "zt") if dim in source.dims
+            }
+        self.ds = xr.open_dataset(src_path, chunks=source_chunks)
+        if verbose:
+            print(f"Source chunk sizes: {dict(self.ds.chunksizes)}")
         rename_dict = {}
         if "longitude" in self.ds.coords:
             rename_dict["longitude"] = "lon"
@@ -144,7 +174,7 @@ class Preprocessor:
             mask_ocean_k = mask_ocean.isel(zt=k).astype("int8")
             if self.use_mask == False:
                 mask_ocean_k = None
-            hf = HorizontalFilter(grid, k, self.ds.time, filter_scale_km=self.filter_scale_km)
+            hf = HorizontalFilter(grid, k, self.ds.time, filter_scale_km=self.filter_scale_km, backend=self.filter_backend)
             da_interp_go = da.isel(zt=k)
             var_i, var_filtered = hf.apply_filter(da_interp_go)
             regrid = HorizontalRegridder(
@@ -153,6 +183,9 @@ class Preprocessor:
                     verbose=self.verbose,
                     )
             var_processed = regrid(var_filtered)
+            if self.filter_backend == "gpu":
+                # Release the full-resolution host plane before the next depth.
+                var_processed = var_processed.compute()
             da_processed.append(var_processed)
         processed = xr.concat(da_processed, dim="zt")
         processed = processed.assign_coords(zt=self.z_target)
@@ -172,7 +205,7 @@ class Preprocessor:
         if self.use_mask == False:
             mask_ocean = None
         if self.filtering:
-            hf = HorizontalFilter(grid, -1, self.ds.time, filter_scale_km=self.filter_scale_km)
+            hf = HorizontalFilter(grid, -1, self.ds.time, filter_scale_km=self.filter_scale_km, backend=self.filter_backend)
             var_i, var_filtered = hf.apply_filter(da)
         else:
             var_filtered = da
@@ -207,7 +240,7 @@ class Preprocessor:
             mask_ocean_k = mask_ocean.isel(zt=k).astype("int8")
             if self.use_mask == False:
                 mask_ocean_k = None
-            hf = HorizontalFilter(grid, k, self.ds.time, filter_scale_km=self.filter_scale_km)
+            hf = HorizontalFilter(grid, k, self.ds.time, filter_scale_km=self.filter_scale_km, backend=self.filter_backend)
             da_u_go = da_u.isel(zt=k)
             da_v_go = da_v.isel(zt=k)
             u, u_filtered = hf.apply_filter(da_u_go)
@@ -224,6 +257,9 @@ class Preprocessor:
                     )
             var_u_processed = regrid_u(u_filtered)
             var_v_processed = regrid_v(v_filtered)
+            if self.filter_backend == "gpu":
+                var_u_processed = var_u_processed.compute()
+                var_v_processed = var_v_processed.compute()
             da_u_processed.append(var_u_processed)
             da_v_processed.append(var_v_processed)
 
@@ -255,7 +291,7 @@ class Preprocessor:
             mask_ocean = None
 
         if self.filtering:
-            hf = HorizontalFilter(grid, -1, self.ds.time, filter_scale_km=self.filter_scale_km)
+            hf = HorizontalFilter(grid, -1, self.ds.time, filter_scale_km=self.filter_scale_km, backend=self.filter_backend)
 
             u, u_filtered = hf.apply_filter(da_u)
             v, v_filtered = hf.apply_filter(da_v)
@@ -483,7 +519,11 @@ class VerticalProcessor:
         return var.interp({self.z_name: z_target})
 
 class HorizontalFilter:
-    def __init__(self, grid,z,time, filter_scale_km=400):
+    def __init__(self, grid,z,time, filter_scale_km=400, backend="cpu"):
+        if backend not in ("cpu", "gpu"):
+            raise ValueError("backend must be cpu or gpu")
+        self.backend = backend
+        self.cp = require_cupy() if backend == "gpu" else None
         self.grid = grid
         self.time = time
         self.lat = self.grid.lat
@@ -508,22 +548,39 @@ class HorizontalFilter:
         kappa_s = self._hc(xr.ones_like(dyw))
 
 
+        grid_vars = {
+            "dxw": dxw, "dyw": dyw, "dxs": dxs, "dys": dys,
+            "wet_mask": mask, "area": area,
+            "kappa_w": kappa_w, "kappa_s": kappa_s,
+        }
+        if self.backend == "gpu":
+            grid_vars = {
+                name: value.copy(data=self.cp.asarray(value.compute().data))
+                for name, value in grid_vars.items()
+            }
         self.filter = gcm_filters.Filter(
             filter_scale=self.filter_scale,
             dx_min=self.dx_min,
             filter_shape=gcm_filters.FilterShape.GAUSSIAN,
             grid_type=gcm_filters.GridType.IRREGULAR_WITH_LAND,
-            grid_vars={
-                "dxw": dxw,
-                "dyw": dyw,
-                "dxs": dxs,
-                "dys": dys,
-                "wet_mask":mask,
-                "area":area,
-                "kappa_w": kappa_w,
-                "kappa_s": kappa_s,
-            }
+            grid_vars=grid_vars,
         )
+
+    def _apply_gpu(self, var):
+        """Filter one time/depth plane at a time on the driver GPU.
+
+        Dask workers do CPU reads/interpolation only. No CUDA arrays enter
+        their task graphs, and xESMF/NetCDF always receive NumPy arrays.
+        """
+        planes = []
+        for index in range(var.sizes["time"]):
+            host = var.isel(time=slice(index, index + 1)).compute()
+            device = host.copy(data=self.cp.asarray(host.data))
+            filtered = self.filter.apply(device, dims=["lat", "lon"])
+            if not isinstance(filtered.data, self.cp.ndarray):
+                raise RuntimeError("gcm-filters unexpectedly returned a CPU array")
+            planes.append(host.copy(data=self.cp.asnumpy(filtered.data)))
+        return xr.concat(planes, dim="time")
 
     def _hc(self,var):
         return var.chunk({"lat":-1,"lon":-1})
@@ -533,10 +590,16 @@ class HorizontalFilter:
                            coords={"time": self.time , "lat": self.lat, "lon": self.lon},
                            dims=("time", "lat", "lon"))
         var = var.chunk({"time": 1,"lat":-1, "lon":-1})
-        var_filtered = self.filter.apply(var, dims=["lat", "lon"])
+        var_filtered = (self._apply_gpu(var) if self.backend == "gpu"
+                        else self.filter.apply(var, dims=["lat", "lon"]))
         return var, var_filtered
 
     def apply_vector_filter(self,u,v):
+        if self.backend == "gpu":
+            raise NotImplementedError(
+                "Use apply_filter separately for u and v, as run_vector does; "
+                "IRREGULAR_WITH_LAND is a scalar Laplacian."
+            )
         u_var = xr.DataArray(u,
                            coords={"time": self.time , "lat": self.lat, "lon": self.lon},
                            dims=("time", "lat", "lon"))
@@ -633,6 +696,8 @@ def parse_args():
     parser.add_argument("--grid-file", type=Path, default=DATA_DIR / "masks.nc", help="Target Veros grid/mask file.")
     parser.add_argument("--weights-dir", type=Path, default=WEIGHTS_DIR, help="Directory for xESMF weight files.")
     parser.add_argument("--weight-name", help="Weight filename stem. Defaults to a dataset-specific name.")
+    parser.add_argument("--filter-backend", choices=("cpu", "gpu"), default="cpu",
+                        help="GCM filter backend. GPU uses CuPy on one visible CUDA device; regridding stays on CPU.")
     parser.add_argument("--filter-scale-km", type=float, default=400, help="Horizontal filter scale in km.")
     parser.add_argument("--filtering", action=argparse.BooleanOptionalAction, default=None, help="Enable or disable filtering.")
     parser.add_argument("--single-depth", action=argparse.BooleanOptionalAction, default=None, help="Treat source zt as singleton.")
@@ -659,6 +724,9 @@ def output_filename(input_path):
 def main():
     args = parse_args()
     config = DATASET_CONFIG[args.dataset]
+    if args.filter_backend == "gpu":
+        cp = require_cupy()
+        print(f"GCM filter backend: GPU (CuPy {cp.__version__}, device {cp.cuda.Device().id})", flush=True)
 
     data_dir = (args.data_dir or config["directory"]).expanduser()
     output_dir = args.output_dir.expanduser()
@@ -699,6 +767,7 @@ def main():
             ncores=args.ncores,
             weight_path=weights_dir,
             weight_name=weight_name,
+            filter_backend=args.filter_backend,
         )
         preprocessor.write(config["variables"], output_dir, output_filename(src_file))
 
